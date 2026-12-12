@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "description": "live.setkernel.com: what setkernel's AI engineers are doing, about a minute behind",
-  "engines": { "node": ">=24.0.0" },
+  "engines": { "node": ">=26 <27" },
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "test:worker": "vitest run",
