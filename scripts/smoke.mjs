@@ -67,7 +67,7 @@ export async function waitForVersion(expected, { base = BASE, fetch: fetchFn = f
   }
 }
 
-// Each route once. Returns [{ name, ok, detail }].
+// Each route once, every route Access guards included (setkernel-live#114). Returns [{ name, ok, detail }].
 export async function checkRoutes(expected, { base = BASE, fetch: fetchFn = fetch }) {
   // `redirectHost`: a 302 also passes, but only to that exact host. Only the status and that host are printed.
   const status = (name, path, want, { redirectHost } = {}) => async () => {
@@ -105,6 +105,13 @@ export async function checkRoutes(expected, { base = BASE, fetch: fetchFn = fetc
     // on Access's own host), 401 or 403; the Worker's own 503 (no USAGE_AUD) also refuses. A 200
     // means the route is open, and a 302 anywhere else is not Access.
     status("GET /usage/data", "/usage/data", [401, 403, 503], { redirectHost: ACCESS_HOST })(),
+    // The private page itself (public/usage/, served by the Worker behind the same app and check).
+    status("GET /usage/", "/usage/", [401, 403, 503], { redirectHost: ACCESS_HOST })(),
+    // The ingest routes sit behind the "live ingest" Access app. The Worker answers a GET there with
+    // 405 before any token check, so a 405 (or any answer from the Worker) means Access let it through.
+    status("GET /ingest", "/ingest", [401, 403], { redirectHost: ACCESS_HOST })(),
+    status("GET /ingest/usage", "/ingest/usage", [401, 403], { redirectHost: ACCESS_HOST })(),
+    status("GET /ingest/limits", "/ingest/limits", [401, 403], { redirectHost: ACCESS_HOST })(),
   ]);
 }
 
