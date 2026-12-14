@@ -25,6 +25,8 @@ function site({ version = () => SHA, override = {} } = {}) {
     if (path === "/github/webhook") return new Response("Method not allowed", { status: 405 });
     if (path === "/github/queue") return new Response("Access", { status: 401 });
     if (path === "/usage/data") return new Response("Usage is not configured", { status: 503 });
+    if (path === "/usage/") return new Response(null, { status: 302, headers: { Location: "https://setkernel.cloudflareaccess.com/cdn-cgi/access/login/live.example?kid=abc" } });
+    if (["/ingest", "/ingest/usage", "/ingest/limits"].includes(path)) return new Response("Access", { status: 401 });
     return new Response("Not found", { status: 404 });
   };
   return { fetch, calls };
@@ -40,7 +42,7 @@ test("passes at once when the deployed version is already serving", async () => 
   const { fetch, calls } = site();
   const { ok, lines } = await smoke(SHA, { base: BASE, fetch, ...clock() });
   assert.equal(ok, true, lines.join("\n"));
-  assert.deepEqual(new Set(calls.map((c) => c.path)), new Set(["/api/state", "/", "/api/replay?h=1", "/github/webhook", "/github/queue", "/usage/data"]));
+  assert.deepEqual(new Set(calls.map((c) => c.path)), new Set(["/api/state", "/", "/api/replay?h=1", "/github/webhook", "/github/queue", "/usage/data", "/usage/", "/ingest", "/ingest/usage", "/ingest/limits"]));
   assert.ok(calls.every((c) => c.init.redirect === "manual"), "never follows redirects");
   assert.equal(lines.filter((l) => l.startsWith("FAIL")).length, 0);
 });
@@ -99,6 +101,15 @@ test("each route check fails on its own wrong answer", async () => {
     ["/usage/data", () => new Response(null, { status: 302, headers: { Location: "https://login.example/cdn-cgi/access/login/live.example?kid=abc" } }), "GET /usage/data", "302 to login.example, want"],
     ["/usage/data", () => new Response(null, { status: 302, headers: { Location: "https://setkernel.cloudflareaccess.com.evil.example/x" } }), "GET /usage/data", "302 to setkernel.cloudflareaccess.com.evil.example, want"],
     ["/usage/data", () => new Response(null, { status: 302 }), "GET /usage/data", "302 to no Location, want"],
+    // The private page and the ingest routes (setkernel-live#114): a login-free answer means Access is open.
+    ["/usage/", () => new Response("<!doctype html>", { status: 200 }), "GET /usage/", "200, want 401 or 403 or 503 or 302 to setkernel.cloudflareaccess.com"],
+    ["/usage/", () => new Response(null, { status: 302, headers: { Location: "https://login.example/x" } }), "GET /usage/", "302 to login.example, want"],
+    ["/ingest", () => new Response("Method not allowed", { status: 405 }), "GET /ingest", "405, want 401 or 403 or 302 to setkernel.cloudflareaccess.com"],
+    ["/ingest", () => new Response(null, { status: 302, headers: { Location: "https://login.example/x" } }), "GET /ingest", "302 to login.example, want"],
+    ["/ingest/usage", () => new Response("Method not allowed", { status: 405 }), "GET /ingest/usage", "405, want 401 or 403"],
+    ["/ingest/usage", () => new Response("ok", { status: 200 }), "GET /ingest/usage", "200, want 401 or 403"],
+    ["/ingest/limits", () => new Response("Method not allowed", { status: 405 }), "GET /ingest/limits", "405, want 401 or 403"],
+    ["/ingest/limits", () => new Response("Ingest is not configured", { status: 503 }), "GET /ingest/limits", "503, want 401 or 403"],
     ["/api/state", () => Response.json({ agents: {}, version: SHA }), "GET /api/state", "missing keys: counts, byAgent"],
     ["/api/state", () => Response.json([1]), "GET /api/state", "missing keys"],
     ["/api/state", () => new Response("Not found", { status: 404 }), "GET /api/state", "404 (not JSON)"],
@@ -168,4 +179,22 @@ test("a 302 elsewhere fails without printing its URL", async () => {
   const { ok, lines } = await smoke(SHA, { base: BASE, fetch, ...clock() });
   assert.equal(ok, false);
   assert.doesNotMatch(lines.join("\n"), /s3cret|token|login/);
+});
+
+test("the gated routes pass on each way Access refuses a visitor with no login", async () => {
+  const access = "https://setkernel.cloudflareaccess.com/cdn-cgi/access/login/live.example?kid=abc";
+  const refusals = {
+    "/usage/": [401, 403, 503, 302],
+    "/ingest": [401, 403, 302],
+    "/ingest/usage": [401, 403, 302],
+    "/ingest/limits": [401, 403, 302],
+  };
+  for (const [path, statuses] of Object.entries(refusals)) {
+    for (const status of statuses) {
+      const answer = () => new Response(null, status === 302 ? { status, headers: { Location: access } } : { status });
+      const { fetch } = site({ override: { [path]: answer } });
+      const results = await checkRoutes(SHA, { base: BASE, fetch });
+      assert.ok(results.every((r) => r.ok), `${path} ${status}: ${JSON.stringify(results.filter((r) => !r.ok))}`);
+    }
+  }
 });
