@@ -26,6 +26,15 @@ name: Deploy
 #   token after the same `check`. It has no route, so it checks the live deployment itself and rolls back
 #   in the same job; like `deploy` and `rollback` it installs no scripts and runs nothing but wrangler.
 #   It doesn't wait for the page's deploy, and the page's smoke doesn't wait for it.
+# - Every step runs as bash -euo pipefail (setkernel-live#114): without pipefail a failed wrangler piped
+#   into jq read as "no version was live". A wrangler call that fails while the live version is read
+#   now fails the job before anything is deployed.
+# - `deploy` marks the publish as started just before `wrangler deploy`, and `smoke` runs whenever it
+#   started, so a Deploy step that fails after it activated a version (a timeout after the upload) still
+#   gets the smoke and, if that fails, the rollback.
+# - The issue `report` opens has the four headings the Lead releases on (setkernel-live#107), names the
+#   failed jobs and steps (read with actions: read), and gets `owner` only for a rollback or a
+#   credential failure.
 on:
   push:
     branches: [main]
@@ -36,6 +45,10 @@ permissions: {}
 concurrency:
   group: deploy-${{ github.event.repository.name }}
   cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
 
 jobs:
   # The same checks as ci.yml, on this exact commit, before anything is deployed.
@@ -69,6 +82,7 @@ jobs:
     outputs:
       previous-version: ${{ steps.live.outputs.version }}
       previous-sha: ${{ steps.live.outputs.sha }}
+      publish: ${{ steps.publish.outputs.publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,19 +107,23 @@ jobs:
             CF-Access-Client-Id: ${{ secrets.CF_ACCESS_CLIENT_ID }}
             CF-Access-Client-Secret: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
       # What a failed smoke rolls back to: the version serving all traffic, and the commit its message
-      # names. A Worker with no deployment yet has nothing to roll back to.
+      # names. No version at 100% leaves both empty: nothing to roll back to. A wrangler call that fails
+      # here fails the job before anything is deployed, so it never reads as "no version was live".
       - name: Record the live version
         id: live
         run: |
           unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           if ! npx --no-install wrangler deployments status --json > "$RUNNER_TEMP/live.json"; then
-            echo "::warning::no live version read, so there is nothing to roll back to"
-            exit 0
+            echo "::error::wrangler could not read the live version, so nothing was deployed (a rollback would have no target)"
+            exit 1
           fi
           version=$(jq -r '[.versions[]? | select(.percentage == 100) | .version_id][0] // empty' "$RUNNER_TEMP/live.json")
           [ -n "$version" ] || exit 0
-          message=$(npx --no-install wrangler versions view "$version" --json |
-            jq -r '.annotations["workers/message"] // empty') || message=
+          if ! npx --no-install wrangler versions view "$version" --json > "$RUNNER_TEMP/version.json"; then
+            echo "::error::wrangler could not read version ${version}, so nothing was deployed (a rollback could not be smoked)"
+            exit 1
+          fi
+          message=$(jq -r '.annotations["workers/message"] // empty' "$RUNNER_TEMP/version.json")
           sha=$(printf '%s\n' "$message" | sed -n 's/^deploy \([0-9a-f]\{40\}\)$/\1/p')
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
@@ -113,16 +131,22 @@ jobs:
       # /api/state shows which code the Durable Object runs. GITHUB_WEBHOOK_SECRET (/github/webhook) and
       # BUZZ_PRIVATE_KEY (the Worker's Buzz identity, setkernel-live#9) come from the same Infisical
       # project and go into this version as Worker secrets, read from stdin, never a file; the deploy
-      # fails if either is missing.
-      - name: Deploy
-        id: deploy
+      # fails if either is missing. `report` reads a failure of this check as a credential failure.
+      - name: Check the Worker secrets are in Infisical
         run: |
           for name in GITHUB_WEBHOOK_SECRET BUZZ_PRIVATE_KEY; do
-            if [ -z "${!name}" ]; then
+            if [ -z "${!name:-}" ]; then
               echo "::error::${name} is not in Infisical (project setkernel-live, prod, /deploy)"
               exit 1
             fi
           done
+      # From here a version may go live even if the Deploy step then fails, so `smoke` runs on this output.
+      - name: Mark the publish as started
+        id: publish
+        run: echo "publish=started" >> "$GITHUB_OUTPUT"
+      - name: Deploy
+        id: deploy
+        run: |
           jq -n '{GITHUB_WEBHOOK_SECRET: env.GITHUB_WEBHOOK_SECRET, BUZZ_PRIVATE_KEY: env.BUZZ_PRIVATE_KEY}' |
             env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
               npx --no-install wrangler deploy --message "deploy ${GITHUB_SHA}" \
@@ -130,8 +154,10 @@ jobs:
 
   # The smoke check, without the deploy token: it fails until the Durable Object runs this commit.
   # Its output is status codes, key names and the version only (scripts/smoke.mjs), never a body.
+  # It runs whenever the publish started, a failed Deploy step included: a version may be live.
   smoke:
     needs: deploy
+    if: ${{ !cancelled() && needs.deploy.outputs.publish == 'started' }}
     runs-on: setkernel-linux
     timeout-minutes: 15
     permissions:
@@ -258,7 +284,8 @@ jobs:
               npx --no-install wrangler "$@" --config workers/meter/wrangler.toml
           }
           live() { wrangler deployments status --json | jq -r '[.versions[]? | select(.percentage == 100) | .version_id][0] // empty'; }
-          before=$(live) || before=
+          # pipefail: a failed read ends the job here, as not-deployed, never as "nothing was live".
+          before=$(live)
           wrangler deploy --message "deploy ${GITHUB_SHA}"
           state=failed # deployed: from here a failure leaves sk-meter on an unknown version
           now=$(live) || now=
@@ -283,16 +310,18 @@ jobs:
           fi
           exit 1
 
-  # Any failure above, the checks included, opens one issue for the agents, and for the owner too when
-  # a failed smoke could not be rolled back or failed again after it, or sk-meter's rollback failed or
-  # had nothing to roll back to. The runner image has curl and jq
-  # but no gh.
+  # Any failure above, the checks included, opens one issue for the agents, with the four headings the
+  # Lead releases on (setkernel-live#107). It gets `owner` too only for a rollback failure (a failed smoke
+  # that could not be rolled back or failed again after it, a publish whose smoke never finished, or
+  # sk-meter's rollback failing or having nothing to roll back to) or a credential failure (the deploy
+  # token or a Worker secret missing from Infisical). The runner image has curl and jq but no gh.
   report:
     needs: [check, deploy, smoke, rollback, smoke-again, meter]
     if: failure()
     runs-on: setkernel-linux
     timeout-minutes: 5
     permissions:
+      actions: read # this run's jobs and steps, to name what failed
       issues: write
     steps:
       - name: Open an issue for the agents
@@ -301,6 +330,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           CHECK: ${{ needs.check.result }}
           DEPLOY: ${{ needs.deploy.result }}
+          PUBLISH: ${{ needs.deploy.outputs.publish }}
           SMOKE: ${{ needs.smoke.result }}
           ROLLBACK: ${{ needs.rollback.result }}
           SMOKE_AGAIN: ${{ needs.smoke-again.result }}
@@ -309,48 +339,114 @@ jobs:
           VERSION: ${{ needs.deploy.outputs.previous-version }}
           PREVIOUS: ${{ needs.deploy.outputs.previous-sha }}
         run: |
+          # shellcheck disable=SC2016 # the backticks in single quotes are Markdown, not expansions
+          api() {
+            curl -fsS "$@" -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28"
+          }
+          sha7=${GITHUB_SHA::7}
           more='[]'
+          owner_why=
+          # Which jobs and steps failed, from this attempt's jobs. If that read fails, the job results stand alone.
+          jobs=$(api "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100") || jobs='{}'
+          failed=$(jq -r '[.jobs[]? | select(.conclusion == "failure") | "- `\(.name)`: " +
+            ([.steps[]? | select(.conclusion == "failure") | "step \"\(.name)\""] |
+              if length > 0 then join(", ") else "no step failed (a timeout or the runner)" end)] | join("\n")' <<< "$jobs") || failed=
+          [ -n "$failed" ] || failed="- (this run's jobs could not be read: the job results below say which failed)"
+          credential=$(jq -r '[.jobs[]? | .steps[]? | select(.conclusion == "failure") | .name |
+            select(. == "Fetch the deploy token from Infisical" or . == "Check the Worker secrets are in Infisical")] | length' <<< "$jobs") || credential=0
+          if [ "$credential" != 0 ]; then
+            more='["owner"]'
+            owner_why=credential
+          fi
           case "${ROLLBACK}:${SMOKE_AGAIN}" in
             success:success)
               rolled="The smoke failed, so this run rolled back to ${VERSION} (${PREVIOUS}), and the smoke passed on that. main is unchanged: fix it there and the next push deploys again." ;;
             success:*)
               more='["owner"]'
+              owner_why=rollback
               if [ -z "$PREVIOUS" ]; then
                 rolled="The smoke failed, so this run rolled back to ${VERSION}, but that version's message names no commit, so no smoke could check it. main is unchanged."
               else
-                rolled="The smoke failed, so this run rolled back to ${VERSION} (${PREVIOUS}), but the smoke failed on that too: the smoke or the environment is wrong, not ${GITHUB_SHA::7}. Nothing was rolled back again. main is unchanged."
+                rolled="The smoke failed, so this run rolled back to ${VERSION} (${PREVIOUS}), but the smoke failed on that too: the smoke or the environment is wrong, not ${sha7}. Nothing was rolled back again. main is unchanged."
               fi ;;
             failure:*)
               more='["owner"]'
-              rolled="The smoke failed and the rollback failed (the job log says why), so ${GITHUB_SHA::7} may still be live. main is unchanged." ;;
+              owner_why=rollback
+              rolled="The smoke failed and the rollback failed (the job log says why), so ${sha7} may still be live. main is unchanged." ;;
             *)
-              rolled="The page: nothing was rolled back, because no smoke failed after its deploy." ;;
+              if [ "$PUBLISH" != started ]; then
+                rolled="The page: nothing was published (the deploy job: ${DEPLOY}), so the version live before still serves."
+              elif [ "$SMOKE" = success ] && [ "$DEPLOY" = success ]; then
+                rolled="The page: ${sha7} deployed and passed the smoke, so nothing was rolled back."
+              elif [ "$SMOKE" = success ]; then
+                rolled="The page: the Deploy step failed after it started to publish, but the smoke passed on ${sha7}, so it is live and works. Nothing was rolled back."
+              else
+                more='["owner"]'
+                owner_why=rollback
+                rolled="The page: the publish started but the smoke did not finish (${SMOKE}), so nothing was rolled back and ${sha7} may be live."
+              fi ;;
           esac
+          if [ "$DEPLOY" = failure ] && [ "$PUBLISH" = started ] && [ "$ROLLBACK" != skipped ]; then
+            rolled="The Deploy step failed after it started to publish, so the smoke ran anyway. ${rolled}"
+          fi
           # sk-meter's own outcome (the meter job). Its rollback failing, or nothing to roll back to, is the owner's.
           case "$METER_ROLLBACK" in
             not-deployed)
               meter_text="sk-meter: the deploy failed before anything changed, so the version live before still serves." ;;
             nothing-live)
               more='["owner"]'
+              owner_why=rollback
               meter_text="sk-meter: this run's version was not serving all traffic, and no version was live before, so nothing was rolled back. sk-meter may be running no version at all." ;;
             done)
               meter_text="sk-meter: this run's version was not serving all traffic, so the meter job rolled back to the version live before, which serves all traffic again." ;;
             failed)
               more='["owner"]'
+              owner_why=rollback
               meter_text="sk-meter: this run's version was not serving all traffic and the rollback failed or did not take, so sk-meter may be on neither version. Read wrangler deployments status --config workers/meter/wrangler.toml." ;;
             *)
               meter_text="" ;;
           esac
-          body="The deploy of ${GITHUB_SHA} failed. Jobs: check ${CHECK}, deploy ${DEPLOY}, smoke ${SMOKE}, rollback ${ROLLBACK}, smoke-again ${SMOKE_AGAIN}, meter ${METER} (sk-meter).
+          # Where the fix likely is, by the failed jobs.
+          files=
+          add() { files="${files}- $1"$'\n'; }
+          if [ "$CHECK" = failure ]; then add "the files ${sha7} changed that "'`npm run validate`'" fails on (the check job's log names them)"; fi
+          if [ "$DEPLOY" = failure ] || [ "$ROLLBACK" = failure ]; then add '`.github/workflows/deploy.yml`'; add '`wrangler.jsonc`'; fi
+          if [ "$SMOKE" = failure ] || [ "$SMOKE_AGAIN" = failure ]; then add '`src/worker.js`'; add '`scripts/smoke.mjs`'; fi
+          if [ "$METER" = failure ]; then add '`workers/meter/`'; fi
+          if [ -z "$files" ]; then add '`.github/workflows/deploy.yml`'; fi
+          # The org's risk classes: owner when only the owner can act or the fix is likely in a workflow.
+          risk=normal
+          if [ -n "$owner_why" ] || [[ "$files" == *".github/workflows/"* ]]; then risk=owner; fi
+          criteria='- [ ] What failed is fixed on main by a pull request that names this issue. Proof: that pull request, merged.
+          - [ ] The deploy succeeds and the smoke check passes. Proof: the link to a Deploy run on main after the fix with every job green.'
+          case "$owner_why" in
+            rollback)
+              criteria="${criteria}"$'\n''- [ ] The owner has confirmed which version of each Worker serves all traffic and that it works. Proof: a comment here naming the version from the Cloudflare dashboard'"'"'s Deployments list, and `node scripts/smoke.mjs --expect <its commit>` passing for the page.' ;;
+            credential)
+              criteria="${criteria}"$'\n''- [ ] The deploy token and both Worker secrets are in Infisical (project setkernel-live, prod, /deploy). Proof: the failed job, re-run, passes its "Fetch the deploy token from Infisical" and "Check the Worker secrets are in Infisical" steps.' ;;
+          esac
+          body="## Why
+          The deploy of ${GITHUB_SHA} failed. Run: ${RUN_URL}
+          Commit: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}
+
+          Failed jobs and steps:
+          ${failed}
+
+          Job results: check ${CHECK}, deploy ${DEPLOY}, smoke ${SMOKE}, rollback ${ROLLBACK}, smoke-again ${SMOKE_AGAIN}, meter ${METER} (sk-meter).
 
           ${rolled}
           ${meter_text}
 
-          Run: ${RUN_URL}
+          README \"Reading a failed smoke\" says what each smoke line means.
 
-          README \"Reading a failed smoke\" says what each smoke line means."
-          jq -n --arg title "Deploy failed for ${GITHUB_SHA::7}" --arg body "$body" --argjson more "$more" \
+          ## Acceptance criteria
+          ${criteria}
+
+          ## Files likely touched
+          ${files}
+          ## Risk class
+          ${risk}"
+          jq -n --arg title "Deploy failed for ${sha7}" --arg body "$body" --argjson more "$more" \
             '{title: $title, body: $body, labels: ["agent-ready"]} | .labels += $more' |
-            curl -fsS -X POST "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues" \
-              -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" --data-binary @- > /dev/null
+            api -X POST "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues" --data-binary @- > /dev/null
