@@ -7,6 +7,8 @@ import { ENGINEERS, cleanEvent } from "../src/logic.js";
 import { BIN, BINS, activeBins, chartWindow, keyItems, moment, momentTitle, poleTally, prep, readout, scrubKey, silentLanes, tableRows } from "../public/lib/day.js";
 import { GRID, WALL, fitWall, hourRules, labelFits, pageMode } from "../public/lib/layout.js";
 import { busyDay, downDay, quietDay, runDay } from "../public/lib/demo.js";
+import { homeMidnight } from "../public/lib/state.js";
+import { clock } from "../public/lib/words.js";
 
 const TZ = "America/Halifax";
 const NOW = Date.UTC(2026, 9, 14, 19, 40) / 1000; // Wednesday 14 October 2026, 16:40 ADT
@@ -324,3 +326,26 @@ test("hour rules: Halifax midnight is Today, then every third hour of the Halifa
   assert.equal(labelFits(650, 500, 900), false);
   assert.equal(labelFits(870, 500, 900), false);
 });
+
+// On the day the clocks change and the day after, the Halifax day is not 24 hours from midnight,
+// so the rules must follow the Halifax wall clock, not the hours since midnight (setkernel-live#140).
+for (const iso of ["2026-11-01T15:00:00Z", "2026-11-02T15:00:00Z", "2027-03-14T15:00:00Z", "2027-03-15T15:00:00Z"]) {
+  test(`hour rules around a clock change: every third Halifax hour on ${iso}`, () => {
+    const now = Date.parse(iso) / 1000;
+    const mid = homeMidnight(now);
+    const rules = hourRules(now - 86_400, now, mid);
+    const hourOf = (ts) => Number(new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", hourCycle: "h23" }).format(new Date(ts * 1000)));
+    assert.deepEqual(rules.filter((r) => r.mid).map((r) => r.ts), [mid]);
+    const others = rules.filter((r) => !r.mid);
+    assert.ok(others.length >= 6, `${others.length} rules`);
+    for (const r of others) {
+      assert.equal(hourOf(r.ts) % 3, 0, `${new Date(r.ts * 1000).toISOString()} is ${hourOf(r.ts)}:00 in Halifax`);
+      // the label chart.js draws beside the rule (clock(ts, tz)) reads that Halifax hour
+      assert.equal(clock(r.ts, TZ), `${String(hourOf(r.ts)).padStart(2, "0")}:00`);
+    }
+    // no third hour of the window is missed
+    for (let h = Math.ceil((now - 86_400) / 3600) * 3600; h <= now; h += 3600) {
+      if (hourOf(h) % 3 === 0 && h !== mid) assert.ok(others.some((r) => r.ts === h), new Date(h * 1000).toISOString());
+    }
+  });
+}
