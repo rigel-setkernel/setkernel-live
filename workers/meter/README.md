@@ -43,6 +43,11 @@ workflows (each read Infisical through an identity bound to a workflow there).
   reset is named in the alert. Flags act on actual use, not the projection.
 - Every run compares each flag with KV and writes or deletes only what differs, so a flag deleted
   by hand comes back on the next run (within the hour).
+- Flags are written strongest first: `refuse`, then `degrade`, then `alert`. A KV write or delete
+  that fails doesn't stop the others: the run still sends the alert and saves `meter:report` with
+  the failure in `flagErrors`, logs `sk-meter: flag write failed: <flag>: <error>`, and then fails
+  with an error naming each flag, so the cron event shows as failed. The next run, comparing each
+  flag with KV, writes the one that was missed.
 - A `meter:report` or `meter:drill` that isn't a JSON object is treated as absent and logged
   (`meter:report is malformed`); a bad report is rewritten by that run, which sends the full
   baseline as a first run does.
