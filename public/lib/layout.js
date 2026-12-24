@@ -1,6 +1,8 @@
 // The Day page's geometry (docs/design/v3/day): the grid, which layout a width gets, the axis
 // labels and the wall's scale. Pure, so it is tested; public/lib/chart.js and app.js use it.
 
+import { HOME_ZONE } from "./state.js";
+
 // One grid for every layout: widths, gaps and row heights in multiples of 8 (4 for the half step).
 // gutL is the name gutter, gutR the Now column; the rows are Polaris, a lane, CI and the gap
 // between groups. The wall uses the same numbers: fitWall scales the whole canvas.
@@ -30,13 +32,15 @@ export function fitWall(width, height) {
 }
 
 // The hour rules across the window [t0, end] (seconds): midnight in Halifax ("Today") and every
-// third hour of the Halifax day. Each is { ts, mid } where mid marks the day's start.
+// third hour of the Halifax day. Each is { ts, mid } where mid marks the day's start. The hour is
+// read off the Halifax clock, not counted from midnight: the days the clocks change are 23 or 25
+// hours long (setkernel-live#140).
+const homeHour = new Intl.DateTimeFormat("en-GB", { timeZone: HOME_ZONE, hour: "2-digit", hourCycle: "h23" });
 export function hourRules(t0, end, mid) {
   const out = [];
   for (let h = Math.ceil(t0 / 3600) * 3600; h <= end; h += 3600) {
     const isMid = h === mid;
-    const hourHere = Math.round((h - mid) / 3600 + 48) % 24;
-    if (isMid || hourHere % 3 === 0) out.push({ ts: h, mid: isMid });
+    if (isMid || Number(homeHour.format(new Date(h * 1000))) % 3 === 0) out.push({ ts: h, mid: isMid });
   }
   return out;
 }
