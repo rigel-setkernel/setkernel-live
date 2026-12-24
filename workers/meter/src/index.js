@@ -49,13 +49,21 @@ export async function run(env, now, { fetchImpl = fetch, table = allowances, ret
 
   // Flags first: they are what stops spend. Each run checks every flag against KV and writes or
   // deletes only what differs, so a flag deleted by hand (or one left over from before) is put
-  // right within the hour.
+  // right within the hour. The strongest flag (refuse) goes first, and a failed write doesn't stop
+  // the others, the alert or the report: the run records it and fails at the end (#141).
   const current = await Promise.all(FLAGS.map((name) => kv.get(KEYS[name])));
-  for (const [i, name] of FLAGS.entries()) {
+  const flagErrors = {};
+  for (const [i, name] of [...FLAGS.entries()].reverse()) {
     const is = report.flags[name];
-    if (is && JSON.stringify(is) !== current[i]) await kv.put(KEYS[name], JSON.stringify(is));
-    else if (!is && current[i] != null) await kv.delete(KEYS[name]);
+    try {
+      if (is && JSON.stringify(is) !== current[i]) await kv.put(KEYS[name], JSON.stringify(is));
+      else if (!is && current[i] != null) await kv.delete(KEYS[name]);
+    } catch (e) {
+      flagErrors[name] = e.message;
+      console.error(`sk-meter: flag write failed: ${name}: ${e.message}`);
+    }
   }
+  if (Object.keys(flagErrors).length) report.flagErrors = flagErrors;
 
   // Alert when the state changes, when a metric goes on pace (at most once a day each), or when
   // runs were missed; retry each hour until one is delivered. The first run has nothing to compare
@@ -88,6 +96,11 @@ export async function run(env, now, { fetchImpl = fetch, table = allowances, ret
   const on = FLAGS.filter((f) => report.flags[f]);
   const gap = report.gap ? `; no run between ${report.gap.since} and now` : "";
   console.log(`sk-meter: flags ${on.join(",") || "none"}; errors ${report.errors.join(",") || "none"}; unknown ${report.unknown.join(",") || "none"}; unread ${report.unread.join(",") || "none"}${gap}`);
+  // Thrown last, so the cron event shows as failed (sk-watch watches for those) after everything
+  // else this run could do was done.
+  if (report.flagErrors) {
+    throw new Error(`sk-meter: flag write failed: ${Object.entries(report.flagErrors).map(([f, m]) => `${f} (${m})`).join(", ")}`);
+  }
   return report;
 }
 

@@ -217,6 +217,35 @@ test("alerts: the baseline on the first run, then only on change, retried until 
   assert.equal(hook.length, 3, "delivered once");
 });
 
+test("a failed flag write: refuse is written first, the alert sent and the report saved, then the run fails", async () => {
+  const kv = memoryKV();
+  const order = [];
+  const put = kv.put;
+  kv.put = async (key, value) => {
+    order.push(key);
+    if (key === KEYS.alert) throw new Error("KV put failed: 500");
+    return put(key, value);
+  };
+  const hook = [];
+  const env = { ...ENV, ...WEBHOOK, GUARD: kv };
+  await assert.rejects(
+    run(env, HOUR(1), { fetchImpl: fakeGraphQL(rowsFor("ai_neurons", 9600), { webhook: hook }) }),
+    /flag write failed: alert \(KV put failed: 500\)/,
+  );
+  assert.ok(kv.data.has(KEYS.refuse), "refuse is written");
+  assert.ok(kv.data.has(KEYS.degrade), "degrade is written");
+  assert.equal(kv.data.has(KEYS.alert), false);
+  assert.deepEqual(order.slice(0, 3), [KEYS.refuse, KEYS.degrade, KEYS.alert], "strongest flag first");
+  assert.equal(hook.length, 1, "the alert is sent");
+  const report = JSON.parse(kv.data.get(REPORT_KEY));
+  assert.deepEqual(report.flagErrors, { alert: "KV put failed: 500" });
+  // with KV working again, the next run writes the missing flag
+  kv.put = put;
+  const r = await run(env, HOUR(2), { fetchImpl: fakeGraphQL(rowsFor("ai_neurons", 9601), { webhook: hook }) });
+  assert.ok(kv.data.has(KEYS.alert));
+  assert.equal(r.flagErrors, undefined);
+});
+
 test("no webhook configured: the flags still act and the alert is logged", async () => {
   const kv = memoryKV();
   const r = await run({ ...ENV, GUARD: kv }, HOUR(1), { fetchImpl: fakeGraphQL(rowsFor("ai_neurons", 9000)) });
