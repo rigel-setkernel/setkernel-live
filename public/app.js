@@ -10,6 +10,7 @@ import { BIN, BINS, keyItems, prep, readout, scrubKey, tableRows } from "/lib/da
 import { fitWall, pageMode } from "/lib/layout.js";
 import { drawNowList, drawTall, drawWide, fillLegend, fillTable } from "/lib/chart.js";
 import { busyDay, downDay, quietDay, runDay } from "/lib/demo.js";
+import { nextReconnect } from "/lib/backoff.js";
 
 const $ = (id) => document.getElementById(id);
 const root = document.documentElement;
@@ -176,18 +177,21 @@ async function loadReplay() {
   }
 }
 
-// live: the state first (the page draws at once), then the WebSocket, reconnecting with backoff;
+// live: the state first (the page draws at once), then the WebSocket, reconnecting with a jittered
+// backoff that resets only after a socket stayed open a while (lib/backoff.js);
 // each connection reloads the replay, so a gap while it was down fills in
-let ws, retry = 1000;
+let ws, backoff = 1000;
 function connect() {
+  let opened = 0;
   ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
-  ws.onopen = () => { retry = 1000; loadReplay(); };
+  ws.onopen = () => { opened = Date.now(); loadReplay(); };
   ws.onmessage = (m) => {
     try { apply(JSON.parse(m.data)); } catch (err) { console.error(err); }
   };
   ws.onclose = () => {
-    setTimeout(connect, retry);
-    retry = Math.min(retry * 2, 30_000);
+    const next = nextReconnect(backoff, opened ? Date.now() - opened : 0, Math.random);
+    backoff = next.backoff;
+    setTimeout(connect, next.wait);
   };
 }
 async function startLive() {
